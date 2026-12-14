@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>主节点 · 云端 Chromium</title>
+<link rel="icon" href="data:,">
+<style>
+*{box-sizing:border-box}
+html{background:#f4f5f6}
+body{margin:0;color:#20272c;background:#f4f5f6;font:16px/1.6 -apple-system,BlinkMacSystemFont,sans-serif}
+main{display:grid;place-items:center;height:100dvh}
+canvas{display:block;width:min(100vw,160dvh);height:auto;background:#fff;touch-action:none}
+canvas[hidden],section[hidden]{display:none}
+section{padding:32px;max-width:560px}
+h1{font-size:24px;font-weight:600;margin:0 0 12px}
+p{margin:0;color:#47545d}
+code{font:inherit;color:#122f44;user-select:all}
+textarea{position:fixed;top:0;left:0;opacity:0;pointer-events:none;width:1px;height:1px;resize:none}
+output:not(:empty){position:fixed;bottom:22px;left:50%;transform:translateX(-50%);width:max-content;max-width:90vw;background:#20272c;color:#fff;padding:8px 16px;border-radius:8px}
+</style>
+</head>
+<body>
+<main>
+<section id="info" role="status"><h1>正在连接主节点</h1><p>网页在云端 Chromium 中运行。只有你主动复制或粘贴时，才会传送文本。</p></section>
+<canvas width="1440" height="900" id="surface" aria-label="主节点云端 Chromium 窗口" hidden></canvas>
+<textarea id="keyboard" aria-label="向云端浏览器输入文字" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+<output aria-live="polite"></output>
+</main>
+<script src="/app.js"></script>
+</body></html>

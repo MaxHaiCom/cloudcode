@@ -1,0 +1,6 @@
+CloudCode
+Copyright 2026 CloudCode contributors
+
+CloudCode is an independent project. It does not include Claude Code,
+Chromium, Firefox, noVNC, sing-box or their proprietary service credentials.
+See THIRD_PARTY.md for the Go dependencies.

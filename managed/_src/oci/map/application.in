@@ -1,0 +1,40 @@
+    target="https://claude.ai/login"
+    if check:
+        # Exercise only an offline canary. No account form or user clipboard.
+        test=Path("/tmp/proof.html")
+        test.write_text("""<!doctype html><meta charset="utf-8"><title>Ready</title>
+<body style="background:rgb(184,44,44)"><textarea autofocus></textarea><script>
+const t=document.querySelector('textarea');
+t.oninput=()=>{if(t.value==='Cloud 中文 518'){document.title='Input confirmed';document.body.style.background='rgb(31,166,65)'}}
+</script></body>""")
+        target=test.as_uri()
+    gui=child(flags+["--user-data-dir="+profile,"--window-position=0,0","--window-size=1440,900",target])
+    window=None
+    def visible():
+        nonlocal window
+        if gui.poll() is not None:return False
+        result=run(["xdotool","search","--all","--onlyvisible","--pid",str(gui.pid),"--class","[Cc]hromium"],stdin=sp.DEVNULL)
+        for candidate in result.stdout.split():
+            if not candidate.isdigit():continue
+            wid=candidate.decode("ascii")
+            geom=run(["xdotool","getwindowgeometry","--shell",wid],stdin=sp.DEVNULL).stdout.splitlines()
+            if b"WIDTH=1439" in geom and b"HEIGHT=899" in geom:
+                run(["xdotool","windowsize",wid,"1440","900"],stdin=sp.DEVNULL)
+                continue
+            if b"WIDTH=1440" in geom and b"HEIGHT=900" in geom:
+                window=int(wid)
+                return True
+        return False
+    wait(visible,16,"app window")
+    run(["xdotool","windowfocus",str(window)],stdin=sp.DEVNULL).check_returncode()
+    for table in ("/proc/net/tcp","/proc/net/tcp6"):
+        if Path(table).exists():
+            for row in Path(table).read_text().splitlines()[1:]:
+                fields=row.split()
+                require(fields[3]!="0A" or fields[1]=="0100007F:4966","unexpected listener")
+    try:
+        stream(window,(gui,proxy,screen),check)
+    finally:
+        if gui.poll() is None:
+            gui.terminate()
+            gui.wait(timeout=7)

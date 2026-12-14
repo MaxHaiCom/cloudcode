@@ -1,0 +1,8 @@
+    # No window manager, shell, or desktop. Only the selected application
+    # resource is exported. X11 transport itself stays private to the namespace.
+    def tool(binary,*args):
+        env=dict(os.environ,LD_LIBRARY_PATH="/opt/map/usr/lib/aarch64-linux-gnu")
+        return sp.Popen(["/opt/map/usr/bin/"+binary,*args],env=env,
+                        stdin=sp.DEVNULL,stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+    screen=tool("Xvfb",":71","-screen","0","1440x900x24","-nolisten","tcp","-auth",os.environ["XAUTHORITY"])
+    wait(lambda:screen.poll() is None and Path(".X11-unix/X71").is_socket(),8,"display")

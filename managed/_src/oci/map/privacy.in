@@ -1,0 +1,44 @@
+    # Local offline page in a disposable profile on the private display. It
+    # must finish before a persisted profile or any webpage can be opened.
+    def permission_preflight():
+        import hashlib
+        managed=Path("/etc/chromium/policies/managed")
+        policy=managed/"restrict.json"
+        require(list(managed.iterdir())==[policy] and not policy.is_symlink() and
+                not os.access(policy,os.W_OK) and
+                hashlib.sha256(policy.read_bytes()).hexdigest()=="POLICY_SHA","browser policy")
+        require(not Path("/dev/bus/usb").exists(),"device isolation")
+        probe=Path("/tmp/permissions.html")
+        probe.write_text("""<!doctype html><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'">
+<title>Checking permissions</title><script>
+(async () => {
+  const checks = ['camera','microphone','notifications','geolocation',
+    'accelerometer','gyroscope','magnetometer','window-management',
+    'local-network-access','local-network','loopback-network'];
+  const statuses = await Promise.all(checks.map(name => navigator.permissions.query({name})));
+  if (!statuses.every(p => p.state === 'denied')) throw Error();
+  document.title='OCIC Permissions OK';
+})().catch(() => {document.title='OCIC Permissions Failed'});
+</script>""")
+        options=[v for v in flags if not v.startswith("--disk-cache-dir=")]
+        p=child(options+["--disk-cache-dir=/tmp/privacy-cache","--user-data-dir=/tmp/privacy-test",probe.as_uri()])
+        try:
+            def ready():
+                require(p.poll() is None,"privacy browser stopped")
+                result=run(["xdotool","search","--all","--onlyvisible","--pid",str(p.pid),
+                            "--name","^OCIC Permissions (OK|Failed)"],stdin=sp.DEVNULL)
+                if result.returncode!=0 or not result.stdout.split():return False
+                wid=result.stdout.split()[0].decode("ascii")
+                require(wid.isdigit(),"privacy probe window")
+                title=run(["xdotool","getwindowname",wid],stdin=sp.DEVNULL).stdout
+                require(title.startswith(b"OCIC Permissions OK"),"permissions not denied")
+                return True
+            wait(ready,10,"permission probe")
+        finally:
+            if p.poll() is None:p.terminate()
+            p.wait(timeout=5)
+    try:permission_preflight()
+    except Exception:
+        print("WEB_FAIL_PRIVACY",flush=True)
+        raise RuntimeError("permission preflight") from None

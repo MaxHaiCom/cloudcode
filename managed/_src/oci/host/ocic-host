@@ -1,0 +1,246 @@
+#!/usr/bin/python3 -IBS
+"""Root-owned Linux launcher for one fixed SSH command. No provider credentials."""
+import ctypes
+import fcntl
+import os
+from pathlib import Path
+import pwd
+import re
+import resource
+import signal
+import socket
+import stat
+import subprocess
+import sys
+
+SELF = "/usr/local/libexec/ocic-host"
+GUEST = "/usr/local/libexec/ocic"
+CLI = "/usr/local/bin/claude"
+PRIVATE_CLI = "/usr/local/libexec/ocic-assets/claude"
+EXIT = "/run/ociexit/connect.sock"
+PROFILE = "/run/ocic-identity"
+ROOT = Path("/mnt")
+ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"}
+COMMAND = re.compile(r"/usr/local/libexec/ocic (_guest|_probe|_login) (/run/oci-claude/[0-9a-f]{32}\.sock)")
+UNSHARE = ["/usr/bin/unshare", "--net", "--mount", "--propagation", "private",
+           "--ipc", "--uts", "--pid", "--fork", "--kill-child=KILL", "--mount-proc", "--"]
+
+
+def require(ok):
+    if not ok:
+        raise RuntimeError("isolation prerequisite failed")
+
+
+def parse(command):
+    found = COMMAND.fullmatch(command)
+    require(found)
+    return found.groups()
+
+
+def run(*args, fds=()):
+    subprocess.run(args, stdin=subprocess.DEVNULL, check=True, env=ENV, pass_fds=fds)
+
+
+def check_profile(user, create=False):
+    s = os.lstat(PROFILE)
+    require(stat.S_ISDIR(s.st_mode) and s.st_uid == user.pw_uid and s.st_gid == user.pw_gid)
+    require(s.st_mode & 0o777 == 0o700)
+    if create and not os.path.ismount(PROFILE):
+        require(not os.listdir(PROFILE))
+        opts = f"size=96M,nr_inodes=8192,mode=0700,uid={user.pw_uid},gid={user.pw_gid},nodev,nosuid,noexec"
+        run("/usr/bin/mount", "-i", "-t", "tmpfs", "-o", opts, "ocic-profile", PROFILE)
+    m = [line.split() for line in Path("/proc/self/mountinfo").read_text().splitlines()
+         if line.split()[4] == PROFILE]
+    require(len(m) == 1 and m[0][-3:-1] == ["tmpfs", "ocic-profile"])
+    require({"nosuid", "nodev", "noexec"} <= set(m[0][5].split(",")))
+    fs = os.statvfs(PROFILE)
+    require(fs.f_blocks * fs.f_frsize <= 96 * 1024 * 1024)
+
+
+def bind(source, dest, kind, uid, writable=False, device=False):
+    """Pin the source inode. Do not allow a user socket to become a host bind."""
+    fd = os.open(source, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        require(kind(info.st_mode) and info.st_uid == uid)
+        if uid:
+            require(info.st_mode & 0o077 == 0)
+        elif not device:
+            require(info.st_mode & 0o022 == 0)
+        target = ROOT / dest.lstrip("/")
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+        if stat.S_ISDIR(info.st_mode):
+            target.mkdir(mode=0o755)
+        else:
+            target.touch(mode=0o600, exist_ok=False)
+        run("/usr/bin/mount", "-i", "--no-canonicalize", "--bind",
+            "/proc/self/fd/" + str(fd), str(target), fds=(fd,))
+        flags = "remount,bind,nosuid," + ("dev" if device else "nodev")
+        flags += ",rw,noexec" if writable else ",ro"
+        run("/usr/bin/mount", "-i", "-o", flags, str(target))
+        require(os.path.samestat(info, target.stat()))
+    finally:
+        os.close(fd)
+
+
+def drop(uid, gid):
+    require(uid > 0 and gid > 0)
+    libc = ctypes.CDLL(None, use_errno=True)
+    # NoNewPrivs, then clear the bounding set before dropping UID and groups.
+    require(libc.prctl(38, 1, 0, 0, 0) == 0)
+    for cap in range(64):
+        rc = libc.prctl(24, cap, 0, 0, 0)
+        require(rc == 0 or ctypes.get_errno() == 22)
+    os.setgroups([])
+    os.setresgid(gid, gid, gid)
+    os.setresuid(uid, uid, uid)
+    require(os.getuid() == uid and not os.getgroups())
+
+
+def start_bridge(uid, gid):
+    # Binding here eliminates the race between proxy startup and CLI startup.
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 18080))
+    listener.listen(32)
+    child = os.fork()
+    if child:
+        listener.close()
+        return child
+    try:
+        os.setsid()
+        fd = os.open("/dev/null", os.O_RDWR)
+        for n in range(3):
+            os.dup2(fd, n)
+        os.dup2(listener.fileno(), 3)
+        os.set_inheritable(3, True)
+        os.closerange(4, 1048576)
+        drop(uid, gid)
+        env = dict(ENV, LISTEN_PID=str(os.getpid()), LISTEN_FDS="1")
+        proxy = "/usr/lib/systemd/systemd-socket-proxyd"
+        os.execve(proxy, [proxy, EXIT], env)
+    finally:
+        os._exit(111)
+
+
+def supervise(mode, sock, proxy_pid):
+    # PID 1 remains inside the jail, without capabilities or privileges. It
+    # owns all orphan reaping, so it cannot steal wait results from Go.
+    guest_pid = os.fork()
+    if guest_pid == 0:
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        os.execve(GUEST, [GUEST, mode, sock], ENV)
+    signal.signal(signal.SIGINT, lambda *_: None)
+    def terminate(*_):
+        os._exit(125)
+    signal.signal(signal.SIGHUP, terminate)
+    signal.signal(signal.SIGTERM, terminate)
+    while True:
+        pid, status = os.wait()
+        if pid == proxy_pid:
+            os._exit(126)
+        if pid == guest_pid:
+            rc = os.waitstatus_to_exitcode(status)
+            os._exit(rc if rc >= 0 else 128 - rc)
+
+
+def isolated(mode, sock, uid, gid, bridge=None):
+    require(os.getuid() == 0 and os.getpid() == 1 and os.isatty(0))
+    require(socket.if_nameindex() == [(1, "lo")])
+    require(not ROOT.is_symlink() and ROOT.is_dir())
+    require(len(Path("/proc/swaps").read_text().splitlines()) == 1)
+    os.chdir("/")
+    os.umask(0o022)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    run("/usr/bin/mount", "--make-rprivate", "/")
+    run("/usr/bin/mount", "-t", "tmpfs", "-o", "mode=0755,size=640M,nodev,nosuid", "tmpfs", str(ROOT))
+    run("/usr/sbin/ip", "link", "set", "lo", "up")
+    socket.sethostname(b"ocic")
+    for name in ("etc", "proc", "run", "dev", "usr/lib", "usr/local/bin", "usr/local/libexec"):
+        (ROOT / name).mkdir(parents=True, exist_ok=True)
+    (ROOT / "lib").symlink_to("usr/lib")
+    (ROOT / "etc/passwd").write_text(f"ocic:x:{uid}:{gid}::/run/oci-claude:/nonexistent\n")
+    (ROOT / "etc/group").write_text(f"ocic:x:{gid}:\n")
+    (ROOT / "etc/hosts").write_text("127.0.0.1 localhost\n")
+    (ROOT / "etc/nsswitch.conf").write_text("passwd: files\ngroup: files\nhosts: files\n")
+    for name in ("tmp", "run/oci-claude"):
+        folder = ROOT / name
+        folder.mkdir(mode=0o700)
+        os.chown(folder, uid, gid)
+    for name in ("null", "zero", "random", "urandom", "tty"):
+        path = "/dev/" + name
+        bind(path, path, stat.S_ISCHR, 0, writable=True, device=True)
+    for name in ("stdin", "stdout", "stderr"):
+        (ROOT / "dev" / name).symlink_to("/proc/self/fd/" + str(("stdin", "stdout", "stderr").index(name)))
+    (ROOT / "dev/fd").symlink_to("/proc/self/fd")
+    bind("/usr/lib/aarch64-linux-gnu", "/usr/lib/aarch64-linux-gnu", stat.S_ISDIR, 0)
+    (ROOT / "usr/lib/ld-linux-aarch64.so.1").symlink_to("aarch64-linux-gnu/ld-linux-aarch64.so.1")
+    cert = "/etc/ssl/certs/ca-certificates.crt"
+    bind(cert, cert, stat.S_ISREG, 0)
+    bind(GUEST, GUEST, stat.S_ISREG, 0)
+    bind(PRIVATE_CLI, CLI, stat.S_ISREG, 0)
+    bind(sock, sock, stat.S_ISSOCK, uid)
+    run("/usr/bin/mount", "-t", "proc", "-o", "nodev,nosuid,noexec,hidepid=2", "proc", str(ROOT/"proc"))
+    proxy_pid = None
+    if mode != "_probe":
+        require(bridge is not None and bridge[0] != uid)
+        bind(PROFILE, "/run/oci-claude/profile", stat.S_ISDIR, uid, writable=True)
+        proxy_pid = start_bridge(*bridge)
+    os.chroot(ROOT)
+    os.chdir("/")
+    os.umask(0o077)
+    os.closerange(3, 1048576)
+    drop(uid, gid)
+    supervise(mode, sock, proxy_pid)
+
+
+def main():
+    require(os.geteuid() == 0 and os.isatty(0) and os.path.abspath(__file__) == SELF)
+    os.environ.clear()
+    os.environ.update(ENV)
+    user = pwd.getpwnam("ocic")
+    require(user.pw_uid > 0 and user.pw_gid > 0)
+    if len(sys.argv) == 3 and sys.argv[1] == "--inside":
+        mode, sock = parse(sys.argv[2])
+        account = None
+        if mode != "_probe":
+            check_profile(user)
+            b = pwd.getpwnam("ocic-bridge")
+            account = (b.pw_uid, b.pw_gid)
+        isolated(mode, sock, user.pw_uid, user.pw_gid, account)
+    require(len(sys.argv) == 2 and os.getpid() != 1)
+    mode, sock = parse(sys.argv[1])
+    parent = os.lstat("/run/oci-claude")
+    require(stat.S_ISDIR(parent.st_mode) and parent.st_uid == user.pw_uid and parent.st_mode & 0o777 == 0o700)
+    before = os.lstat(sock)
+    require(stat.S_ISSOCK(before.st_mode) and before.st_uid == user.pw_uid)
+    os.chdir("/")
+    try:
+        # root-owned lock covers probes, logins and sessions, including setup.
+        lock = os.open(SELF, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if mode != "_probe":
+            require(len(Path("/proc/swaps").read_text().splitlines()) == 1)
+            check_profile(user, True)
+        cmd = ["/usr/bin/systemd-run", "--scope", "--quiet", "--collect",
+               "--unit=ocic-session.scope", "-p", "MemoryMax=2G", "-p", "MemorySwapMax=0",
+               "-p", "CPUQuota=150%", "-p", "TasksMax=160", "--"]
+        cmd += UNSHARE + [SELF, "--inside", sys.argv[1]]
+        child = subprocess.Popen(cmd, env=ENV)
+        def stop(*_):
+            child.kill()
+        signal.signal(signal.SIGHUP, stop)
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        return child.wait()
+    finally:
+        if os.path.lexists(sock) and os.path.samestat(before, os.lstat(sock)):
+            os.unlink(sock)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception:
+        sys.exit("ocic: isolated session unavailable")

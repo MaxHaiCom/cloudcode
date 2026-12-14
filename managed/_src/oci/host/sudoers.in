@@ -1,0 +1,2 @@
+# Only the forced command with a fixed grammar. The host wrapper validates it again.
+ocic ALL=(root) NOPASSWD: /usr/local/libexec/ocic-host ^/usr/local/libexec/ocic _(guest|probe|login) /run/oci-claude/[0-9a-f]+[.]sock$

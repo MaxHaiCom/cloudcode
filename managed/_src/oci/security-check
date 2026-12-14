@@ -1,0 +1,137 @@
+#!/bin/bash
+# Read-only, pinned Secondary host only. No project files, user credentials or model calls.
+set -euo pipefail
+test "$#" = 0 || exit 2
+vm=$(CDPATH= cd -P "$(dirname "$0")/.." && pwd -P)
+trust=$(cat "$vm/cmd/ocic/update/trust.py")
+test -n "$trust"
+script=$(
+printf '%s\n' "$trust"
+cat <<'PY'
+from pathlib import Path
+import hashlib, os, pwd, shutil, stat, subprocess, sys
+
+if os.uname().nodename != "example-primary" or os.getuid() != 0:
+    sys.exit("主机或权限不匹配")
+failed = []
+def check(ok, text):
+    print("通过" if ok else "需核查", text)
+    if not ok:
+        failed.append(text)
+
+def call(*args):
+    return subprocess.check_output(args, env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LANG":"C"},
+        stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, text=True, timeout=15).strip()
+
+def secure(name, sha):
+    p = Path("/usr/local/libexec") / name
+    s = p.lstat()
+    if not stat.S_ISREG(s.st_mode) or s.st_uid != 0 or s.st_mode & 0o022:
+        return False
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for part in iter(lambda:f.read(1024*1024), b""):
+            h.update(part)
+    if name in ("ocic","ocic-assets/claude") and any(line.split()[4]==str(p) for line in Path("/proc/self/mountinfo").read_text().splitlines()):
+        return False
+    if name!="ocic-assets/claude":
+        return h.hexdigest()==sha
+    if h.hexdigest()==sha:
+        return True
+    receipt = p.parent/("signed-"+h.hexdigest())
+    if receipt.resolve()!=receipt or receipt.stat().st_uid!=0 or stat.S_IMODE(receipt.stat().st_mode)!=0o700:
+        return False
+    version,want,size = signed((receipt/"release.gpg").read_bytes(),(receipt/"manifest.json").read_bytes(),
+                               (receipt/"manifest.sig").read_bytes())
+    return want==h.hexdigest() and size==s.st_size and number(version)>number(ORIGINAL_VERSION)
+
+def runtime_dir(name, profile=False):
+    account=pwd.getpwnam("ocic")
+    p=Path("/run")/name
+    info=p.lstat()
+    if not (stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode)==0o700 and
+            (info.st_uid,info.st_gid)==(account.pw_uid,account.pw_gid)):
+        return False
+    mounts=[line.split() for line in Path("/proc/self/mountinfo").read_text().splitlines()
+            if line.split()[4]==str(p)]
+    if not mounts:
+        # ocic-host creates this dedicated mount lazily on login.
+        return info.st_dev==os.stat("/run").st_dev and (not profile or not any(p.iterdir()))
+    fs=os.statvfs(p)
+    return (profile and len(mounts)==1 and mounts[0][-3:-1]==["tmpfs","ocic-profile"]
+            and {"nosuid","nodev","noexec"}<=set(mounts[0][5].split(","))
+            and 0<fs.f_blocks*fs.f_frsize<=96<<20)
+
+try:
+    pins = {
+        "ocic-assets/claude": "55cdb8e162d190432696ea54010e0fca2e18d06fa7a7127fd563b9ffd4f22624",
+        "ocic": "REBUILD_PIN_012",
+        "ocic-host": "REBUILD_PIN_013",
+        "ocic-ssh": "REBUILD_PIN_016",
+        "oci-order": "REBUILD_PIN_023",
+        "ociengine": "REBUILD_PIN_009",
+        "oci-sing-box": "REBUILD_PIN_010",
+        "ociexit": "REBUILD_PIN_004",
+    }
+    for name, sha in pins.items():
+        check(secure(name, sha), name + " 版本摘要、所有者与写权限")
+    call("sshd", "-t")
+    for u in ("root", "ubuntu", "ocic"):
+        rows = set(call("sshd","-T","-C","user="+u+",host=localhost,addr=127.0.0.1").splitlines())
+        want = {"permitrootlogin no", "passwordauthentication no", "kbdinteractiveauthentication no",
+                "pubkeyauthentication yes","allowagentforwarding no","x11forwarding no","gatewayports no",
+                "permittunnel no","maxauthtries 4","logingracetime 45"}
+        if u == "ocic":
+            want.update({"forcecommand /usr/local/libexec/ocic-ssh", "allowstreamlocalforwarding remote",
+                         "permitlisten none", "permitopen none","maxsessions 1","authenticationmethods publickey"})
+        check(want.issubset(rows), "SSH 生效配置 " + u)
+    for unit in ("ssh.service","fail2ban.service","apt-daily-upgrade.timer","apparmor.service","systemd-timesyncd.service"):
+        check(call("systemctl","show",unit,"-p","ActiveState","--value")=="active", unit)
+    check("Status for the jail: sshd" in call("fail2ban-client","status","sshd"), "SSH 防护已启用")
+    rules = call("iptables", "-S", "INPUT").splitlines()
+    expected = ["-P INPUT ACCEPT","-A INPUT -m state --state RELATED,ESTABLISHED -j ACCEPT",
+                "-A INPUT -p icmp -j ACCEPT","-A INPUT -i lo -j ACCEPT",
+                "-A INPUT -p tcp -m state --state NEW -m tcp --dport 22 -j ACCEPT",
+                "-A INPUT -j REJECT --reject-with icmp-host-prohibited"]
+    check(rules == expected, "主机 IPv4 INPUT 与已核对基线一致")
+    check(not call("ip","-6","-o","addr","show","scope","global"), "未分配全局 IPv6")
+    check(len(Path("/proc/swaps").read_text().splitlines()) == 1, "未启用磁盘交换")
+    check(call("findmnt","-n","-o","FSTYPE","-T","/run")=="tmpfs", "临时目录位于内存")
+    for name in ("oci-claude","ocic-identity"):
+        check(runtime_dir(name,name=="ocic-identity"),name+" 启动目录、属主、权限及挂载")
+    conf=Path("/etc/tmpfiles.d/ocic.conf")
+    s=conf.lstat()
+    check(stat.S_ISREG(s.st_mode) and s.st_uid==0 and not s.st_mode&0o022 and
+          hashlib.sha256(conf.read_bytes()).hexdigest()=="REBUILD_PIN_024",
+          "下次开机创建目录的规则")
+    check(call("systemctl","is-enabled","ssh.socket")=="enabled" and
+          call("systemctl","is-active","ssh.socket")=="active","开机 SSH 套接字")
+    check(call("timedatectl","show","-p","NTPSynchronized","--value")=="yes","系统时钟已同步")
+    check(not call("systemctl","--failed","--no-legend","--plain","--no-pager"),"无失败的系统单元")
+    print("系统内核",os.uname().release,"· 启动标识",Path("/proc/sys/kernel/random/boot_id").read_text().strip()[:8])
+    status = [call("systemctl","show",x+".service","-p","ActiveState","--value")
+              for x in ("ocic-order","ociexit","ociengine")]
+    if status == ["active"]*3:
+        print("提示  正在使用专用出口，退出后再查回收状态")
+    else:
+        check(status==["inactive"]*3 and not any(os.path.lexists(p) for p in
+              ("/run/oci-approval","/run/ociexit/connect.sock","/run/oci-private/engine-client.json")),
+              "空闲时出口、套接字和临时身份已回收")
+    print("根分区剩余 %.1f GiB" % (shutil.disk_usage("/").free / (1<<30)))
+    if Path("/run/reboot-required").exists():
+        print("提示  系统有待重启更新，请安排维护时段，重启后需要重新登录 Claude")
+except Exception as exc:
+    sys.exit("巡检未完成 " + type(exc).__name__)
+if failed:
+    sys.exit(1)
+print("主节点只读巡检完成")
+PY
+)
+result=0
+report=$(printf '%s\n' "$script" | /usr/bin/ssh -T -F /dev/null -o IdentityAgent=none -o IdentitiesOnly=yes \
+  -i "$HOME/.ssh/cloudcode_admin" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+  -o UpdateHostKeys=no -o ForwardAgent=no -o ClearAllForwardings=yes \
+  -o ConnectTimeout=18 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 \
+  ubuntu@192.0.2.20 'sudo -n /usr/bin/python3 -IBS -') || result=$?
+printf '%s\n' "$report"
+test "$result" = 0 && test "$(printf '%s\n' "$report" | tail -n 1)" = '主节点只读巡检完成' || exit 1

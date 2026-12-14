@@ -1,0 +1,221 @@
+#!/opt/homebrew/bin/python3 -IBS
+"""Local read-only check. No SSH, SSH sync, agent writing, account login or VM workload."""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import calendar
+import json
+import math
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+NODES = {"primary":"主节点", "secondary":"备节点"}
+STEP = 5
+WINDOW = 7 * 24 * 60 // STEP
+BASE = Path.home()/".local/share/ocic-fleet"
+RECEIPT = BASE/"latest.txt"
+
+
+def iso(dt):
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def points(rows, start, end, ident):
+    if len(rows)!=1 or rows[0]["dimensions"]["resourceId"]!=ident:
+        raise ValueError()
+    result = {}
+    for point in rows[0]["aggregated-datapoints"]:
+        ts = datetime.fromisoformat(point["timestamp"].replace("Z","+00:00"))
+        if not start <= ts < end:
+            continue
+        ix = int((ts-start).total_seconds()//(60*STEP))
+        v = float(point["value"])
+        if not math.isfinite(v) or v<0 or ix in result:
+            raise ValueError()
+        result[ix] = v
+    return result
+
+
+def summarize(data, gbps):
+    cpu, mem, rx, tx = data
+    if any(not p for p in data) or max(max(cpu.values()),max(mem.values()))>100 or not gbps>0:
+        raise ValueError()
+    common = sorted(set.intersection(*(set(d) for d in data)))
+    if not common:
+        raise ValueError()
+    p95 = sorted(cpu[i] for i in common)[math.ceil(.95*len(common))-1]
+    peak = max(mem[i] for i in common)
+    # Never treat raw agent byte counters as throughput. Exclude restart
+    # boundaries and holes. Sum both directions for a conservative reference.
+    rates = [(rx[i]-rx[i-1]+tx[i]-tx[i-1])*8/(60*STEP*gbps*1e9)*100
+             for i in common if i-1 in rx and i-1 in tx and
+             rx[i]>=rx[i-1] and tx[i]>=tx[i-1]]
+    complete = len(common)==WINDOW and len(rates)==WINDOW-1
+    net = max(rates, default=None)
+    low = net is not None and max(p95,peak,net)<20
+    if not complete:
+        state = "七天样本不完整"
+    elif low:
+        state = "七天观测均低，需核对 Oracle 回收通知"
+    else:
+        state = "部分观测达到 20%，仍需核对 Oracle 通知"
+    if not complete and low:
+        state += "，已有样本偏低"
+        if len(common) >= WINDOW*5//7:
+            state += "，已积累至少五天低使用样本，请核对 Oracle 通知"
+    return f"{state} · 共同五分钟样本 {len(common)}/{WINDOW} · CPU P95 {p95:.2f}% · 内存峰值 {peak:.2f}% · 网络估算峰值 " + (f"{net:.4f}%" if net is not None else "未知")
+
+
+def cost(items):
+    if not items:
+        return "暂无计费记录，费用未知"
+    totals = {}
+    for row in items:
+        amount = float(row["computed-amount"])
+        cur = row["currency"]
+        if not math.isfinite(amount) or not isinstance(cur,str) or not cur.isascii() or len(cur)!=3 or not cur.isupper():
+            raise ValueError()
+        totals[cur] = totals.get(cur,0)+amount
+    return "本月已报告净额 " + " / ".join(f"{x:g} {c}" for c,x in sorted(totals.items())) + "，数据有延迟"
+
+
+def unpack(raw):
+    # OCI CLI places pagination headers beside data. Never publish a partial
+    # month as a complete zero-cost snapshot or log an opaque continuation.
+    obj = json.loads(raw)
+    if obj.get("opc-next-page") or obj.get("next-page") or obj.get("has-more"):
+        raise ValueError()
+    return obj["data"]
+
+
+def report(api, cfg, node, now):
+    # Let the agent publish the last intervals. Five-minute resolution
+    # also avoids the seven-day lookback edge of one-minute queries.
+    end = now.replace(second=0,microsecond=0)-timedelta(minutes=10+now.minute%STEP)
+    start = end-timedelta(days=7)
+    tenancy = cfg["tenancy"]
+    deadline = time.monotonic()+260
+    def read(args):
+        cmd = [api["OCI_BIN"],"--profile",cfg["oci_profile"],*args,"--output","json"]
+        cmd.extend(["--connection-timeout","24","--read-timeout","30","--no-retry"])
+        for attempt in range(3):
+            remaining = deadline-time.monotonic()
+            if remaining < 1:
+                raise TimeoutError()
+            try:
+                r = subprocess.run(cmd,check=True,stdin=subprocess.DEVNULL,capture_output=True,
+                                   timeout=min(56,remaining),env={**os.environ,"SUPPRESS_LABEL_WARNING":"True"})
+                return unpack(r.stdout)
+            except (subprocess.TimeoutExpired,subprocess.CalledProcessError):
+                if attempt==2:
+                    raise
+                time.sleep(1.5*(attempt+1))
+    rows = []
+    ok = True
+    try:
+        machines = [m for m in read(["compute","instance","list","-c",tenancy,"--all"])
+                    if m["lifecycle-state"]!="TERMINATED"]
+        m, = machines
+        if (m["display-name"]!=cfg["display_name"] or m["shape"]!="VM.Standard.A1.Flex"
+                or m["lifecycle-state"]!="RUNNING"):
+            raise ValueError()
+        sc = m["shape-config"]
+        cores, memory = float(sc["ocpus"]), float(sc["memory-in-gbs"])
+        hours = calendar.monthrange(now.year,now.month)[1]*24
+        rows.append(f"运行中 · {cores:g} 核 {memory:g} GB · 整月运行估算 {hours*cores:g} OCPU 小时、{hours*memory:g} GB 小时")
+        def series(metric):
+            data = read(["monitoring","metric-data","summarize-metrics-data","-c",tenancy,
+                         "--namespace","oci_computeagent","--start-time",iso(start),"--end-time",iso(end),
+                         "--resolution","5m","--query-text",metric+'[5m]{resourceId = "'+m["id"]+'"}.mean()'])
+            return points(data,start,end,m["id"])
+        with ThreadPoolExecutor(2) as pool:
+            data = list(pool.map(series,["CpuUtilization","MemoryUtilization","NetworksBytesIn","NetworksBytesOut"]))
+        rows.append(summarize(data,float(sc["networking-bandwidth-in-gbps"])))
+    except Exception:
+        rows.append("监控数据未核实，请核对控制台" if rows else "实例或规格未核实，请核对控制台")
+        ok = False
+    try:
+        day = now.replace(hour=0,minute=0,second=0,microsecond=0)
+        items = read(["usage-api","usage-summary","request-summarized-usages","--tenant-id",tenancy,
+                     "--time-usage-started",iso(day.replace(day=1)),"--time-usage-ended",iso(day+timedelta(days=1)),
+                     "--granularity","DAILY","--query-type","COST","--group-by",'["service"]'])
+        if items.get("next-page") or items.get("has-more"):
+            raise ValueError()
+        rows.append(cost(items["items"]))
+    except Exception:
+        rows.append("本月计费数据核对失败，费用未知")
+        ok = False
+    return NODES[node]+"\n  "+"\n  ".join(rows), ok
+
+
+def private():
+    BASE.mkdir(mode=0o700,exist_ok=True)
+    if BASE.resolve()!=BASE or BASE.stat().st_uid!=os.getuid() or BASE.stat().st_mode&0o077:
+        raise ValueError()
+
+
+def save(text):
+    private()
+    with tempfile.NamedTemporaryFile(dir=BASE,delete=False,mode="w") as f:
+        f.write(text+"\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name,RECEIPT)
+
+
+def main():
+    os.umask(0o077)
+    if sys.argv[1:]==["--last"]:
+        private()
+        if not RECEIPT.exists():
+            sys.exit("还没有完整巡检记录，请运行 ocic-fleet")
+        s = RECEIPT.lstat()
+        if not stat.S_ISREG(s.st_mode) or s.st_uid!=os.getuid() or s.st_mode&0o077 or s.st_size>8192 or s.st_nlink!=1:
+            sys.exit("巡检记录权限异常")
+        print("上次成功查询的快照，未连接 Oracle")
+        print(RECEIPT.read_text(),end="")
+        if time.time()-s.st_mtime>36*3600:
+            sys.exit("记录已超过 36 小时，请重新核对")
+        return 0
+    daily = sys.argv[1:]==["_daily"]
+    if sys.argv[1:] and not daily:
+        sys.exit("用法  ocic-fleet [--last]")
+    path = Path.home()/".config/cloudcode/inventory.json"
+    s = path.lstat()
+    if not stat.S_ISREG(s.st_mode) or s.st_uid!=os.getuid() or s.st_mode&0o077 or s.st_nlink!=1 or s.st_size>16384:
+        sys.exit("未能验证本机 OCI 工具")
+    api = {"OCI_BIN":"/opt/homebrew/bin/oci","PROFILES":json.loads(path.read_text())}
+    configs = api["PROFILES"]
+    if len({configs[k]["tenancy"] for k in NODES})!=len(NODES) or api["OCI_BIN"]!="/opt/homebrew/bin/oci":
+        sys.exit("租户或 OCI 工具与预期不符")
+    now = datetime.now(timezone.utc)
+    header = "Oracle 双机巡检 · 两个独立租户 · "+iso(now)
+    print(header,flush=True)
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda k:report(api,configs[k],k,now),NODES))
+    for msg,_ in results:
+        print(msg)
+    note = "网络按进出字节增量和标称带宽估算。指标仅供预警，无法证明豁免回收。预算提醒不会自动停机。"
+    print(note)
+    if not all(ok for _,ok in results):
+        print("部分查询失败，已保留上次成功记录。可用 ocic-fleet --last 查看。")
+        return 1
+    text = "\n".join([header,*[msg for msg,_ in results],note])
+    save(text)
+    if daily and ("至少五天低使用样本" in text or "七天观测均低" in text):
+        # No recipient, external service, IP, account name or project content.
+        subprocess.run(["/usr/bin/osascript","-e",
+            'display notification "近期使用率偏低，请查看 Oracle 通知和 ocic-fleet --last。" with title "OCI 双机巡检"'],
+            stdin=subprocess.DEVNULL,capture_output=True,timeout=12)
+    return 0
+
+
+if __name__=="__main__":
+    try:
+        sys.exit(main())
+    except Exception:
+        sys.exit("巡检失败，请核对本机 OCI CLI 和双租户配置")

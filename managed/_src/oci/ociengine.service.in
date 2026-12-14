@@ -1,0 +1,41 @@
+[Unit]
+Description=Private OCI uplink behind a loopback TLS listener
+After=network-online.target
+StopWhenUnneeded=yes
+[Service]
+Type=notify
+DynamicUser=yes
+RuntimeDirectory=oci-private
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=no
+UMask=0077
+EnvironmentFile=/run/oci-approval/uplink.env
+LoadCredential=provider:/run/oci-approval/provider.sock
+ExecStart=/usr/local/libexec/ociengine
+Restart=no
+KillMode=control-group
+TimeoutStartSec=24s
+TimeoutStopSec=4s
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+# sing-box consults the kernel interface table. No CAP_NET_ADMIN or host
+# routing changes are permitted.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+IPAddressAllow=198.51.100.20/32
+MemoryMax=192M
+MemorySwapMax=0
+TasksMax=64

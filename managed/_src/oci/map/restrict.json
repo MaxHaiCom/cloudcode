@@ -1,0 +1,38 @@
+{
+  "PasswordManagerEnabled": false,
+  "DownloadRestrictions": 3,
+  "BrowserSignin": 0,
+  "SyncDisabled": true,
+  "AutofillCreditCardEnabled": false,
+  "AutofillAddressEnabled": false,
+  "DefaultNotificationsSetting": 2,
+  "DefaultGeolocationSetting": 2,
+  "PrintingEnabled": false,
+  "ExtensionInstallBlocklist": [
+    "*"
+  ],
+  "AudioCaptureAllowed": false,
+  "VideoCaptureAllowed": false,
+  "ScreenCaptureAllowed": false,
+  "DefaultSensorsSetting": 2,
+  "DefaultWebUsbGuardSetting": 2,
+  "DefaultWebHidGuardSetting": 2,
+  "DefaultSerialGuardSetting": 2,
+  "DefaultWebBluetoothGuardSetting": 2,
+  "LocalNetworkBlockedForUrls": [
+    "*"
+  ],
+  "LoopbackNetworkBlockedForUrls": [
+    "*"
+  ],
+  "LocalNetworkAccessBlockedForUrls": [
+    "*"
+  ],
+  "MetricsReportingEnabled": false,
+  "UrlKeyedAnonymizedDataCollectionEnabled": false,
+  "SearchSuggestEnabled": false,
+  "RemoteDebuggingAllowed": false,
+  "DefaultWindowManagementSetting": 2,
+  "TranslateEnabled": false,
+  "NetworkPredictionOptions": 2
+}

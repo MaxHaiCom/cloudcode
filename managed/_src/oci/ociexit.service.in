@@ -1,0 +1,41 @@
+# Offline candidate. Session-scoped manual start only. No activation socket.
+[Unit]
+Description=OCI Claude private egress check and CONNECT guard
+After=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=2
+
+[Service]
+Type=exec
+User=ociexit
+Group=oci-bridge
+RuntimeDirectory=ociexit
+RuntimeDirectoryMode=0750
+UMask=0077
+# Root-managed. Only EXPECTED_IPV4 and BRIDGE_UID belong in this file.
+EnvironmentFile=/etc/oci-claude/egress.env
+# Ephemeral client identity for the local TLS listener, never the provider's credentials.
+StandardInput=file:/run/oci-private/engine-client.json
+ExecStart=/usr/local/libexec/ociexit serve --proxy 127.0.0.1:28443 --expected ${EXPECTED_IPV4} --bridge-uid ${BRIDGE_UID}
+Restart=no
+KillMode=control-group
+TimeoutStopSec=5
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+MemoryMax=128M
+TasksMax=64

@@ -1,0 +1,10 @@
+#!/bin/sh
+# Fixed ForceCommand, executed under the unprivileged SSH account.
+# No shell interpolation of the command requested by the remote peer.
+set -eu
+[ -t 0 ] && [ -n "${SSH_ORIGINAL_COMMAND:-}" ] || exit 126
+case "$SSH_ORIGINAL_COMMAND" in
+    "/usr/local/libexec/ocic _"*) ;;
+    *) exit 126 ;;
+esac
+exec /usr/bin/sudo -n -- /usr/local/libexec/ocic-host "$SSH_ORIGINAL_COMMAND"

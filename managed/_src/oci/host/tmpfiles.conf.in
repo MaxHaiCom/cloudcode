@@ -1,0 +1,3 @@
+# Empty runtime directories on a non-swappable tmpfs. Never install as shared storage.
+d /run/oci-claude 0700 ocic ocic -
+d /run/ocic-identity 0700 ocic ocic -
